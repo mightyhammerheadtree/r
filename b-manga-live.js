@@ -8,9 +8,16 @@
 // Then click the circular "open" button. The app opens in its own
 // about:blank window, assembled from freshly fetched repo files.
 //
-// Mirror chain: jsDelivr -> raw.githubusercontent.com -> github.io Pages
-// (first mirror that serves index.html wins for the whole launch, so files
-// can't skew across versions mid-deploy).
+// Mirror chain (first healthy wins for the whole launch, so files can't
+// skew across versions mid-deploy):
+//   1. raw.githubusercontent.com  — 5-min edge cache, always current
+//   2. cdn.jsdelivr.net @main    — fast CDN, but ~12-h branch cache; the
+//   3. cdn.jsdelivr.net @HEAD       loader purges the edge before fetching
+//      (a random one of the two jsDelivr refs is used per launch — each
+//      ref is a separate edge-cache entry, so one stale entry can't pin
+//      every launch; @master/@latest are NOT used: they'd silently pin an
+//      old tag/branch the day one is created)
+//   4. github.io Pages           — the deployed site, 10-min cache
 //
 // If every mirror fails (offline / blocked), the splash offers a direct link
 // to the deployed site and a retry button.
@@ -19,9 +26,15 @@
 // window.open('about:blank') -> mount app there.
 
 const BM_MIRRORS = [
+  "https://raw.githubusercontent.com/mightyhammerheadtree/read/HEAD",
   "https://cdn.jsdelivr.net/gh/mightyhammerheadtree/read@main",
-  "https://raw.githubusercontent.com/mightyhammerheadtree/read/main",
+  "https://cdn.jsdelivr.net/gh/mightyhammerheadtree/read@HEAD",
   "https://mightyhammerheadtree.github.io/read",
+];
+let BM_PURGE_BASE = "https://purge.jsdelivr.net/gh/mightyhammerheadtree/read@%s/";
+const BM_FILE_LIST_APIS = [
+  "https://api.github.com/repos/mightyhammerheadtree/read/git/trees/HEAD?recursive=1",
+  "https://data.jsdelivr.com/v1/packages/gh/mightyhammerheadtree/read@HEAD",
 ];
 const BM_FALLBACK_FILES = [
   "index.html",
@@ -36,7 +49,6 @@ const BM_FALLBACK_FILES = [
   "sources/mangatown.js",
   "sources/mangataro.js",
   "sources/mangafox.js",
-  "sources/weebcentral.js",
   "sources/madara.js",
   "sources/anilist.js",
   "sources/mangaupdates.js",
@@ -48,7 +60,6 @@ const BM_FALLBACK_FILES = [
   "assets/fonts/nunito-sans-latin.woff2",
 ];
 const BM_FALLBACK_URL = "https://mightyhammerheadtree.github.io/read/index.html";
-let BM_TREE_API = 'https://api.github.com/repos/mightyhammerheadtree/read/git/trees/main?recursive=1';
 const BM_REQUIRED = [
   "index.html",
   "app.js",
@@ -68,26 +79,44 @@ function bmWantedPaths(all) {
     /\.(js|mjs|css|html|wasm|woff2)$/.test(p));
 }
 
-// Discover the file list from the GitHub trees API so new upstream files
-// (a new sources/*.js, a renamed asset) are picked up without a loader
-// update. Falls back to the baked-in list when the API is unreachable or
-// rate-limited (60 req/h per IP unauthenticated).
+// Discover the file list so new upstream files (a new sources/*.js, a
+// renamed asset) are picked up without a loader update. Tiers:
+//   1. GitHub trees API (freshest; 60 req/h per IP, may 403)
+//   2. data.jsdelivr packages API (no auth, tracks the repo shortly after
+//      each push)
+//   3. baked-in list (offline last resort; fetch-on-miss self-heal below
+//      covers files it doesn't know)
 async function bmFileList(log) {
-  try {
-    const res = await fetch(BM_TREE_API, { headers: { Accept: 'application/vnd.github+json' } });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const data = await res.json();
-    const paths = (data.tree || []).filter(t => t.type === 'blob').map(t => t.path);
-    const wanted = bmWantedPaths(paths);
-    for (const req of BM_REQUIRED) {
-      if (!wanted.includes(req)) throw new Error('required file missing from tree: ' + req);
+  for (let tier = 0; tier < BM_FILE_LIST_APIS.length; tier++) {
+    try {
+      const res = await fetch(BM_FILE_LIST_APIS[tier], { headers: { Accept: 'application/json' } });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      const paths = Array.isArray(data.tree)
+        ? data.tree.filter(t => t.type === 'blob').map(t => t.path)   // GitHub
+        : bmFlattenJsDelivr(data.files || []);                        // data.jsdelivr
+      const wanted = bmWantedPaths(paths);
+      for (const req of BM_REQUIRED) {
+        if (!wanted.includes(req)) throw new Error('required file missing from tree: ' + req);
+      }
+      log('file list from ' + (tier ? 'data.jsdelivr' : 'GitHub API') + ': ' + wanted.length + ' files');
+      return wanted;
+    } catch (e) {
+      log('file-list tier ' + (tier + 1) + ' failed (' + String(e.message || e).slice(0, 60) + ')');
     }
-    log('file list from GitHub API: ' + wanted.length + ' files');
-    return wanted;
-  } catch (e) {
-    log('tree API failed (' + String(e.message || e).slice(0, 60) + ') — using baked-in list of ' + BM_FALLBACK_FILES.length);
-    return BM_FALLBACK_FILES;
   }
+  log('using baked-in list of ' + BM_FALLBACK_FILES.length);
+  return BM_FALLBACK_FILES;
+}
+
+// data.jsdelivr returns a nested {type:'directory', files:[...]} tree.
+function bmFlattenJsDelivr(nodes, prefix = '') {
+  const out = [];
+  for (const n of nodes) {
+    if (n.type === 'directory') out.push(...bmFlattenJsDelivr(n.files || [], prefix + n.name + '/'));
+    else out.push(prefix + n.name);
+  }
+  return out;
 }
 
 function bmTypeOf(path) {
@@ -125,9 +154,36 @@ async function bmFetch(url, asText) {
   return asText ? res.text() : new Uint8Array(await res.arrayBuffer());
 }
 
-// Probe mirrors in order; the first that serves index.html wins.
-async function bmPickMirror(log) {
-  for (const base of BM_MIRRORS) {
+// Ask jsDelivr to drop its edge cache for the files under this mirror's ref
+// (file-level purges; directory purges don't propagate). Fire-and-forget
+// with a hard timeout — the launch must not wait on the purge service.
+function bmPurgeMirror(base, paths, log) {
+  let ref = (base.match(/@([^/]+)$/) || [])[1];
+  if (!ref) return Promise.resolve();
+  const files = paths.filter(p => /\.(js|mjs|css|html|wasm|woff2)$/.test(p)).slice(0, 40);
+  log('purging jsDelivr edge for @' + ref + ' (' + files.length + ' files) …');
+  return Promise.allSettled(files.map(p =>
+    Promise.race([
+      fetch(BM_PURGE_BASE.replace('%s', encodeURIComponent(ref)) + p, { mode: 'cors' }),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('purge timeout')), 3000)),
+    ]).catch(() => {}) // purge failures are never fatal
+  ));
+}
+
+// Probe mirrors in order; the first that serves index.html wins. The two
+// jsDelivr refs (a distinct-ref pair: @main, @HEAD) are collapsed into ONE
+// candidate — a coin flip picks which ref this launch uses. Every ref is a
+// separate edge-cache entry, so a stale edge on one ref can't pin every
+// launch (the user's shuffle idea; verified that query strings do NOT bust
+// jsDelivr — same etag, same Age — so refs are the only lever).
+async function bmPickMirror(paths, log) {
+  const jsdRefs = BM_MIRRORS.filter(b => b.includes('cdn.jsdelivr.net'));
+  const rest = BM_MIRRORS.filter(b => !b.includes('cdn.jsdelivr.net'));
+  const pick = jsdRefs.length ? jsdRefs[Math.floor(Math.random() * jsdRefs.length)] : null;
+  const chain = pick
+    ? [...rest.slice(0, 1), pick, ...rest.slice(1), ...jsdRefs.filter(b => b !== pick)]
+    : rest;
+  for (const base of chain) {
     try {
       log('probing ' + base + ' …');
       await bmFetch(base + '/index.html', true);
@@ -291,10 +347,14 @@ function bmInstallStorageShim(W) {
 // ── fetch everything and build the mount kit ──
 async function bmAssemble(log) {
   const t0 = performance.now();
-  const base = await bmPickMirror(log);
+  const paths = await bmFileList(log);
+  const base = await bmPickMirror(paths, log);
   if (!base) throw new Error('no mirror reachable (offline?)');
 
-  const paths = await bmFileList(log);
+  // jsDelivr edge cache can lag a push by hours — purge the ref before
+  // fetching from it (no-op for raw/Pages mirrors, which don't cache long).
+  if (base.includes('cdn.jsdelivr.net')) await bmPurgeMirror(base, paths, log);
+
   log('fetching ' + paths.length + ' repo files …');
   let list = await Promise.all(paths.map(async p => {
     const type = bmTypeOf(p);
@@ -456,13 +516,14 @@ async function bmLaunch() {
     });
   });
 
-  // Also expose for power users / tests. BM_CONFIGURE({ mirrors, treeApi,
-  // fallbackFiles }) lets a host override where files are fetched from
-  // (used by the test suite to point at a local mirror).
+  // Also expose for power users / tests. BM_CONFIGURE({ mirrors, fileListApis,
+  // fallbackFiles, purgeBase }) lets a host override where files are fetched
+  // from (used by the test suite to point at a local mirror).
   window.BM_LAUNCH = bmLaunch;
   window.BM_CONFIGURE = opts => {
     if (Array.isArray(opts.mirrors) && opts.mirrors.length) BM_MIRRORS.splice(0, BM_MIRRORS.length, ...opts.mirrors);
-    if (typeof opts.treeApi === 'string') BM_TREE_API = opts.treeApi;
+    if (Array.isArray(opts.fileListApis) && opts.fileListApis.length) BM_FILE_LIST_APIS.splice(0, BM_FILE_LIST_APIS.length, ...opts.fileListApis);
+    if (typeof opts.purgeBase === 'string') BM_PURGE_BASE = opts.purgeBase;
     if (Array.isArray(opts.fallbackFiles) && opts.fallbackFiles.length) BM_FALLBACK_FILES.splice(0, BM_FALLBACK_FILES.length, ...opts.fallbackFiles);
   };
 }());
