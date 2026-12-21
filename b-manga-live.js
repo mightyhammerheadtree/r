@@ -8,16 +8,16 @@
 // Then click the circular "open" button. The app opens in its own
 // about:blank window, assembled from freshly fetched repo files.
 //
-// Mirror chain (first healthy wins for the whole launch, so files can't
-// skew across versions mid-deploy):
-//   1. raw.githubusercontent.com  — 5-min edge cache, always current
-//   2. cdn.jsdelivr.net @main    — fast CDN, but ~12-h branch cache; the
-//   3. cdn.jsdelivr.net @HEAD       loader purges the edge before fetching
-//      (a random one of the two jsDelivr refs is used per launch — each
-//      ref is a separate edge-cache entry, so one stale entry can't pin
-//      every launch; @master/@latest are NOT used: they'd silently pin an
-//      old tag/branch the day one is created)
-//   4. github.io Pages           — the deployed site, 10-min cache
+// Fetch strategy — pin the exact commit, so everything opens:
+//   1. Resolve main's current commit sha (GitHub commits API), then fetch
+//      every file from cdn.jsdelivr.net/gh/...@<sha>/... A @<sha> URL is
+//      immutable (cache-control: immutable, max-age=1y): all files from ONE
+//      commit, never stale, never skewed, no purging, no shuffling.
+//   2. If the API is rate-limited or unreachable, fall back to ref mirrors
+//      (first healthy wins for the whole launch):
+//        raw.githubusercontent.com/HEAD (5-min cache, always current)
+//        cdn.jsdelivr.net@main (fast CDN, purged first — branch caches lag)
+//        github.io Pages (deployed site)
 //
 // If every mirror fails (offline / blocked), the splash offers a direct link
 // to the deployed site and a retry button.
@@ -25,10 +25,11 @@
 // Style follows abndnce/cod's bootstrap: replace host body -> launch button ->
 // window.open('about:blank') -> mount app there.
 
-const BM_MIRRORS = [
+let BM_SHA_API = "https://api.github.com/repos/mightyhammerheadtree/read/commits/main";
+let BM_JSD_BASE = "https://cdn.jsdelivr.net/gh/mightyhammerheadtree/read";
+const BM_REF_MIRRORS = [
   "https://raw.githubusercontent.com/mightyhammerheadtree/read/HEAD",
   "https://cdn.jsdelivr.net/gh/mightyhammerheadtree/read@main",
-  "https://cdn.jsdelivr.net/gh/mightyhammerheadtree/read@HEAD",
   "https://mightyhammerheadtree.github.io/read",
 ];
 let BM_PURGE_BASE = "https://purge.jsdelivr.net/gh/mightyhammerheadtree/read@%s/";
@@ -128,23 +129,31 @@ function bmTypeOf(path) {
 }
 
 // ── launcher UI (centered circular "open" button at any viewport) ──
+// Black button, flamingo-pink border + text, lowercase Nunito Sans, smaller
+// text. The button is the ONLY thing on the page — no status text of any
+// kind ("fetching …", mirror names, nothing). The font is the repo's own
+// nunito-sans woff2 pulled from the CDN (with a system-font fallback while
+// it loads / if it fails, so the button never renders unstyled).
 const BM_LAUNCHER_CSS = `
 .bm-launch, .bm-launch * { all: unset !important; box-sizing: border-box !important; }
 .bm-launch { position: fixed !important; inset: 0 !important; z-index: 2147483647 !important;
   display: grid !important; place-items: center !important; background: #000 !important; }
 .bm-launch button { display: grid !important; place-items: center !important;
   width: min(38vmin, 22rem) !important; height: min(38vmin, 22rem) !important; min-width: 9rem !important; min-height: 9rem !important;
-  margin: 0 !important; padding: 0 !important; border: 0 !important; border-radius: 50% !important;
-  background: #07ffa2 !important; color: #005c37 !important;
-  font: 800 min(9vmin, 3.4rem)/1 system-ui, sans-serif !important; letter-spacing: .04em !important;
-  text-transform: lowercase !important; cursor: pointer !important;
-  box-shadow: 0 0 60px rgba(7, 255, 162, .25) !important;
-  transition: transform .15s ease, box-shadow .15s ease !important; }
-.bm-launch button:hover:not(:disabled) { transform: scale(1.04) !important; box-shadow: 0 0 90px rgba(7, 255, 162, .4) !important; }
+  margin: 0 !important; padding: 0 !important;
+  border: min(.8vmin, 4px) solid #ff69b4 !important; border-radius: 50% !important;
+  background: #000 !important; color: #ff69b4 !important;
+  font: 700 min(5.4vmin, 1.9rem)/1 'Nunito Sans', 'Nunito Sans Variable', system-ui, sans-serif !important;
+  letter-spacing: .04em !important; text-transform: lowercase !important; cursor: pointer !important;
+  transition: transform .15s ease !important; }
+.bm-launch button:hover:not(:disabled) { transform: scale(1.04) !important; }
 .bm-launch button:active:not(:disabled) { transform: scale(.97) !important; }
 .bm-launch button:disabled { opacity: .45 !important; cursor: default !important; }
-.bm-launch .bm-spin { position: fixed !important; inset: auto 0 18vh !important; display: block !important;
-  text-align: center !important; font: 400 .85rem/1.5 system-ui, sans-serif !important; color: #9a9 !important; }
+@font-face {
+  font-family: 'Nunito Sans';
+  src: url("https://cdn.jsdelivr.net/gh/mightyhammerheadtree/read@main/assets/fonts/nunito-sans-latin.woff2") format('woff2');
+  font-weight: 200 1000; font-style: normal; font-display: swap;
+}
 `;
 
 // ── fetch helpers ──
@@ -170,20 +179,22 @@ function bmPurgeMirror(base, paths, log) {
   ));
 }
 
-// Probe mirrors in order; the first that serves index.html wins. The two
-// jsDelivr refs (a distinct-ref pair: @main, @HEAD) are collapsed into ONE
-// candidate — a coin flip picks which ref this launch uses. Every ref is a
-// separate edge-cache entry, so a stale edge on one ref can't pin every
-// launch (the user's shuffle idea; verified that query strings do NOT bust
-// jsDelivr — same etag, same Age — so refs are the only lever).
-async function bmPickMirror(paths, log) {
-  const jsdRefs = BM_MIRRORS.filter(b => b.includes('cdn.jsdelivr.net'));
-  const rest = BM_MIRRORS.filter(b => !b.includes('cdn.jsdelivr.net'));
-  const pick = jsdRefs.length ? jsdRefs[Math.floor(Math.random() * jsdRefs.length)] : null;
-  const chain = pick
-    ? [...rest.slice(0, 1), pick, ...rest.slice(1), ...jsdRefs.filter(b => b !== pick)]
-    : rest;
-  for (const base of chain) {
+// Resolve the tip commit of main. The GitHub commits API is the only
+// browser-usable (CORS) endpoint that returns the commit sha; its 403
+// rate-limit responses are CORS-readable too, so failure is catchable.
+async function bmResolveSha(log) {
+  const res = await fetch(BM_SHA_API, { headers: { Accept: 'application/vnd.github+json' }, cache: 'no-store' });
+  if (!res.ok) throw new Error('HTTP ' + res.status + ' from commits API');
+  const data = await res.json();
+  const sha = data.sha || data.commit?.tree?.sha;
+  if (!/^[0-9a-f]{40}$/.test(sha || '')) throw new Error('no sha in commits API response');
+  return sha;
+}
+
+// Probe fallback (branch) mirrors in order; the first that serves
+// index.html wins for the whole launch.
+async function bmPickRefMirror(log) {
+  for (const base of BM_REF_MIRRORS) {
     try {
       log('probing ' + base + ' …');
       await bmFetch(base + '/index.html', true);
@@ -194,6 +205,24 @@ async function bmPickMirror(paths, log) {
     }
   }
   return null;
+}
+
+// Decide where this launch fetches from. Preferred: the jsDelivr URL pinned
+// to main's current commit (immutable + atomic). Fallback: a branch mirror
+// (commits API rate-limited), with a purge first when that mirror is
+// jsDelivr (its branch edge cache can lag a push by hours).
+async function bmPickMirror(paths, log) {
+  try {
+    const sha = await bmResolveSha(log);
+    const base = BM_JSD_BASE + '@' + sha;
+    log('resolved main @ ' + sha.slice(0, 10) + ' — fetching pinned commit');
+    return base;
+  } catch (e) {
+    log('sha resolve failed (' + String(e.message || e).slice(0, 70) + ') — falling back to branch mirrors');
+  }
+  const base = await bmPickRefMirror(log);
+  if (base && base.includes('cdn.jsdelivr.net')) await bmPurgeMirror(base, paths, log);
+  return base;
 }
 
 // ── module-graph assembly over blob URLs ──
@@ -351,10 +380,6 @@ async function bmAssemble(log) {
   const base = await bmPickMirror(paths, log);
   if (!base) throw new Error('no mirror reachable (offline?)');
 
-  // jsDelivr edge cache can lag a push by hours — purge the ref before
-  // fetching from it (no-op for raw/Pages mirrors, which don't cache long).
-  if (base.includes('cdn.jsdelivr.net')) await bmPurgeMirror(base, paths, log);
-
   log('fetching ' + paths.length + ' repo files …');
   let list = await Promise.all(paths.map(async p => {
     const type = bmTypeOf(p);
@@ -441,15 +466,41 @@ function bmMountApp(appWindow, kit, log) {
   log('app mounted (live from ' + kit.mirror.replace('https://', '') + ')');
 }
 
-// Splash-level failure UI: error message + deployed-site link + retry.
+// Splash-level failure UI: error message + deployed-site link (the only text
+// ever shown besides the button — and only when something actually broke).
 function bmShowFallback(W, message) {
   const D = W.document;
   const st = D.getElementById('st');
   if (!st) return;
   if (st.dataset.done) return;
   st.dataset.done = '1';
-  st.innerHTML = '<div style="color:#e77">could not build b-manga from the repo:<br>' + message + '</div>' +
-    '<div style="margin-top:1rem"><a href="' + BM_FALLBACK_URL + '" target="_blank" rel="noopener">open the deployed site instead</a></div>';
+  st.hidden = false;
+  st.innerHTML = '<div>could not build b-manga from the repo:<br>' + message + '</div>' +
+    '<div><a href="' + BM_FALLBACK_URL + '" target="_blank" rel="noopener">open the deployed site instead</a></div>';
+}
+
+// Splash inside the app window while files download: just the styled
+// circular button, disabled — no status text (progress details go to the
+// console only). On failure the same window shows the error + fallback link.
+const BM_SPLASH_CSS = `html,body{margin:0;height:100%;background:#000}
+button{display:grid;place-items:center;width:min(38vmin,22rem);height:min(38vmin,22rem);
+min-width:9rem;min-height:9rem;margin:0;padding:0;border:min(.8vmin,4px) solid #ff69b4;
+border-radius:50%;background:#000;color:#ff69b4;opacity:.45;
+font:700 min(5.4vmin,1.9rem)/1 'Nunito Sans','Nunito Sans Variable',system-ui,sans-serif;
+letter-spacing:.04em;text-transform:lowercase}
+@font-face{font-family:'Nunito Sans';src:url("https://cdn.jsdelivr.net/gh/mightyhammerheadtree/read@main/assets/fonts/nunito-sans-latin.woff2") format('woff2');
+font-weight:200 1000;font-style:normal;font-display:swap}
+.st{position:fixed;inset:auto 0 12vh;display:grid;place-items:center;gap:1rem;padding:0 1rem;
+color:#e77;font:400 .85rem/1.5 system-ui,sans-serif;text-align:center}
+.st a{color:#ff69b4}`;
+
+function bmShowSplash(D) {
+  D.open();
+  D.write('<!doctype html><title>b-manga</title><style>' + BM_SPLASH_CSS + '</style>' +
+    '<button type="button" disabled>open</button>' +
+    '<div class="st" id="st" hidden></div>');
+  D.close();
+  return D.getElementById('st');
 }
 
 async function bmLaunch() {
@@ -463,16 +514,8 @@ async function bmLaunch() {
     return null;
   }
 
-  // Splash inside the app window while files download.
-  const D = appWindow.document;
-  D.open();
-  D.write('<!doctype html><title>b-manga</title><style>html,body{margin:0;height:100%;background:#000;color:#9a9;' +
-    'font:400 .9rem/1.6 system-ui,sans-serif}.c{position:fixed;inset:0;display:grid;place-items:center;text-align:center}' +
-    '.r{max-width:34rem;padding:1rem}a{color:#07ffa2}</style>' +
-    '<div class="c"><div class="r"><div id="st">fetching the latest b-manga from the repo …</div></div></div>');
-  D.close();
-  const st = D.getElementById('st');
-  const log = s => { console.info('[b-manga]', s); if (st) st.textContent = s; };
+  const st = bmShowSplash(appWindow.document);
+  const log = s => console.info('[b-manga]', s); // console only — no status text on screen
 
   try {
     const kit = await bmAssemble(log);
@@ -482,10 +525,6 @@ async function bmLaunch() {
     console.error('[b-manga] assembly failed', e);
     const msg = e && e.message ? e.message : String(e);
     bmShowFallback(appWindow, msg);
-    if (st && !st.dataset.done) {
-      // fallback UI couldn't mount (no splash element?) — last resort:
-      st.textContent = 'b-manga: ' + msg;
-    }
     return null;
   }
 }
@@ -501,27 +540,24 @@ async function bmLaunch() {
 
   const page = document.createElement('div');
   page.className = 'bm-launch';
-  page.innerHTML = '<button type="button" title="Open b-manga — always the latest from the repo">open</button>' +
-    '<div class="bm-spin" hidden>fetching the latest b-manga from the repo …</div>';
+  page.innerHTML = '<button type="button" title="open b-manga">open</button>';
   document.body.replaceChildren(page); // cod-style: take over the host page
   const button = page.querySelector('button');
-  const spin = page.querySelector('.bm-spin');
 
   button.addEventListener('click', () => {
-    spin.hidden = false;
     button.disabled = true;
-    Promise.resolve(bmLaunch()).finally(() => {
-      button.disabled = false;
-      spin.hidden = true;
-    });
+    Promise.resolve(bmLaunch()).finally(() => { button.disabled = false; });
   });
 
-  // Also expose for power users / tests. BM_CONFIGURE({ mirrors, fileListApis,
-  // fallbackFiles, purgeBase }) lets a host override where files are fetched
-  // from (used by the test suite to point at a local mirror).
+  // Also expose for power users / tests. BM_CONFIGURE({ shaApi, jsdBase,
+  // refMirrors, fileListApis, purgeBase, fallbackFiles }) lets a host
+  // override where files are fetched from (used by the test suite to point
+  // at a local mirror).
   window.BM_LAUNCH = bmLaunch;
   window.BM_CONFIGURE = opts => {
-    if (Array.isArray(opts.mirrors) && opts.mirrors.length) BM_MIRRORS.splice(0, BM_MIRRORS.length, ...opts.mirrors);
+    if (typeof opts.shaApi === 'string') BM_SHA_API = opts.shaApi;
+    if (typeof opts.jsdBase === 'string') BM_JSD_BASE = opts.jsdBase;
+    if (Array.isArray(opts.refMirrors) && opts.refMirrors.length) BM_REF_MIRRORS.splice(0, BM_REF_MIRRORS.length, ...opts.refMirrors);
     if (Array.isArray(opts.fileListApis) && opts.fileListApis.length) BM_FILE_LIST_APIS.splice(0, BM_FILE_LIST_APIS.length, ...opts.fileListApis);
     if (typeof opts.purgeBase === 'string') BM_PURGE_BASE = opts.purgeBase;
     if (Array.isArray(opts.fallbackFiles) && opts.fallbackFiles.length) BM_FALLBACK_FILES.splice(0, BM_FALLBACK_FILES.length, ...opts.fallbackFiles);
