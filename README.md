@@ -1,4 +1,4 @@
-# r (single file versions of some of my repos)
+# read
 b-manga.html - self-explanatory
 
 b-manga.js - go to any js runner and use this code ``` await import("https://cdn.jsdelivr.net/gh/mightyhammerheadtree/r@latest/b-manga.js") ```
